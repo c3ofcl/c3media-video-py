@@ -2714,6 +2714,13 @@ document.addEventListener("contextmenu", (e) => {
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    const panels = [el.clipContextMenu, el.aiActionPanel, el.settingsPanel, el.textEditPanel, el.canvasSizePanel];
+    const anyOpen = panels.some((p) => !p.classList.contains("hidden"));
+    // メニューやパネルが何も開いていなければ、クリップの選択を外す
+    if (!anyOpen && state.selectedClipId && !isTypingTarget(e.target)) {
+      state.selectedClipId = null;
+      renderAll();
+    }
     closeClipContextMenu();
     closeAiPanel();
     closeSettingsPanel();
@@ -2752,34 +2759,18 @@ function isTrackRangeFree(track, start, end) {
   });
 }
 
-// 貼り付け位置:
-//   時刻: 再生ヘッドの位置。ただし再生ヘッドがコピー元クリップの上にあるときは、コピー元のすぐ後ろ
-//         (コピーしてすぐ貼り付けると、元のクリップの隣に並ぶ)。
-//   行:   コピー元と同じ行。その時間帯が空いていない(または行が消えている)ときは、新しいオーバーレイ行。
-// 貼り付け後はそのクリップを選択し、再生ヘッドを終わりへ動かす(連続で貼ると同じ行に隙間なく並ぶ)。
-function pasteClip() {
-  if (!copiedClip) {
-    setStatus("貼り付けるクリップがありません。先にクリップを選んでCtrl+Cでコピーしてください", true);
-    return;
-  }
-  const dur = copiedClip.clip.trimEnd - copiedClip.clip.trimStart;
-  const playhead = currentPlayheadSec();
-  let start = playhead;
-  const source = findClip(copiedClip.sourceClipId);
-  if (source) {
-    const srcStart = source.clip.timelineStart;
-    const srcEnd = srcStart + (source.clip.trimEnd - source.clip.trimStart);
-    if (playhead >= srcStart && playhead < srcEnd) start = srcEnd;
-  }
-  start = Math.max(0, start);
-
-  let track = state.tracks.find((t) => t.trackId === copiedClip.sourceTrackId);
+// srcClipの複製を、行trackIdの時刻startに置く(貼り付けと複製で共用)。その時間帯が空いていない
+// (または行が消えている)ときは、新しいオーバーレイ行に置く。置いたクリップを選択し、再生ヘッドを
+// 終わりへ動かす(連続で貼ると同じ行に隙間なく並ぶ)。
+function placeClipCopy(srcClip, trackId, start) {
+  const dur = srcClip.trimEnd - srcClip.trimStart;
+  let track = state.tracks.find((t) => t.trackId === trackId);
   if (!track || !isTrackRangeFree(track, start, start + dur)) {
     track = newOverlayTrack();
     state.tracks.push(track);
   }
 
-  const clip = structuredClone(copiedClip.clip);
+  const clip = structuredClone(srcClip);
   clip.clipId = `c${++clipCounter}`;
   clip.trackId = track.trackId;
   clip.timelineStart = start;
@@ -2789,8 +2780,79 @@ function pasteClip() {
   state.selectedClipId = clip.clipId;
   state.playheadSec = start + dur;
   if (!state.isPlaying) updateTimeDisplay(state.playheadSec);
+}
+
+// 貼り付け位置は再生ヘッドの位置。ただし再生ヘッドがコピー元クリップの上にあるときは、コピー元のすぐ後ろ
+// (コピーしてすぐ貼り付けると、元のクリップの隣に並ぶ)。行はコピー元と同じ行。
+function pasteClip() {
+  if (!copiedClip) {
+    setStatus("貼り付けるクリップがありません。先にクリップを選んでCtrl+Cでコピーしてください", true);
+    return;
+  }
+  const playhead = currentPlayheadSec();
+  let start = playhead;
+  const source = findClip(copiedClip.sourceClipId);
+  if (source) {
+    const srcStart = source.clip.timelineStart;
+    const srcEnd = srcStart + (source.clip.trimEnd - source.clip.trimStart);
+    if (playhead >= srcStart && playhead < srcEnd) start = srcEnd;
+  }
+  start = Math.max(0, start);
+  placeClipCopy(copiedClip.clip, copiedClip.sourceTrackId, start);
   setStatus(`貼り付けました(${start.toFixed(1)}秒の位置)`);
   renderAll();
+}
+
+// 選択中のクリップを、すぐ後ろに複製する(Ctrl+D)。コピーした内容(copiedClip)は変えない。
+function duplicateSelectedClip() {
+  const found = state.selectedClipId ? findClip(state.selectedClipId) : null;
+  if (!found) {
+    setStatus("複製するクリップを選択してください", true);
+    return;
+  }
+  const srcEnd = found.clip.timelineStart + (found.clip.trimEnd - found.clip.trimStart);
+  placeClipCopy(found.clip, found.track.trackId, srcEnd);
+  setStatus(`複製しました: ${clipDisplayName(found.clip)}`);
+  renderAll();
+}
+
+// 選択中のクリップを切り取る(Ctrl+X)。コピーしてから削除するので、Ctrl+Vで貼り付けられる。
+function cutSelectedClipToClipboard() {
+  if (!state.selectedClipId || !findClip(state.selectedClipId)) {
+    setStatus("切り取るクリップを選択してください", true);
+    return;
+  }
+  copySelectedClip();
+  const name = clipDisplayName(copiedClip.clip);
+  deleteClip(state.selectedClipId);
+  setStatus(`切り取りました: ${name}(Ctrl+Vで貼り付け)`);
+}
+
+// 再生ヘッドの位置でカットする(Ctrl+B)。選択中のクリップがあればそれを、無ければ再生ヘッドの下に
+// あるクリップが1つだけのときにそれを分ける。
+function cutAtPlayheadByKey() {
+  const sec = currentPlayheadSec();
+  if (state.selectedClipId && findClip(state.selectedClipId)) {
+    cutClipAt(state.selectedClipId, sec);
+    return;
+  }
+  const under = state.tracks.flatMap((t) => t.clips).filter((c) => canCutClipAt(c, sec));
+  if (under.length === 1) cutClipAt(under[0].clipId, sec);
+  else if (under.length === 0) setStatus("オレンジのバーをクリップの途中に合わせてから実行してください", true);
+  else setStatus("オレンジのバーの位置に複数のクリップがあります。カットするクリップを選択してください", true);
+}
+
+// 前(dir<0)/次(dir>0)の編集点(どれかのクリップの始まりか終わり)へ再生ヘッドを動かす
+function jumpToEditPoint(dir) {
+  const now = currentPlayheadSec();
+  const EPS = 1e-3;
+  const points = [0];
+  for (const track of state.tracks) {
+    for (const c of track.clips) points.push(c.timelineStart, c.timelineStart + (c.trimEnd - c.trimStart));
+  }
+  const target =
+    dir < 0 ? Math.max(...points.filter((p) => p < now - EPS)) : Math.min(...points.filter((p) => p > now + EPS));
+  if (Number.isFinite(target)) seekTo(target);
 }
 
 // 入力欄にフォーカスがあるときは、普通の文字のコピー＆ペーストに任せる
@@ -2832,7 +2894,53 @@ document.addEventListener("keydown", (e) => {
   } else if (key === "v") {
     e.preventDefault();
     pasteClip();
+  } else if (key === "x" || key === "b" || key === "d") {
+    // Ctrl+Dのブックマーク追加などブラウザの動作は止め、押しっぱなしでは繰り返さない
+    e.preventDefault();
+    if (e.repeat) return;
+    if (key === "x") cutSelectedClipToClipboard();
+    else if (key === "b") cutAtPlayheadByKey();
+    else duplicateSelectedClip();
   }
+});
+
+// 再生操作のショートカット(Space・Home・End・矢印)。入力欄では普通の文字入力・カーソル移動に任せる。
+// preventDefaultで、Spaceや矢印によるページのスクロールを止める。
+const FRAME_SEC = 1 / 30; // 書き出しのフレームレート(30fps)に合わせた1フレーム
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (isTypingTarget(e.target)) return;
+  switch (e.key) {
+    case " ":
+      e.preventDefault();
+      if (!e.repeat) el.playBtn.click();
+      break;
+    case "Home":
+      e.preventDefault();
+      el.rewindBtn.click();
+      break;
+    case "End":
+      e.preventDefault();
+      el.endBtn.click();
+      break;
+    case "ArrowLeft":
+    case "ArrowRight": {
+      e.preventDefault();
+      const step = e.shiftKey ? SKIP_SEC : FRAME_SEC;
+      seekTo(currentPlayheadSec() + (e.key === "ArrowLeft" ? -step : step));
+      break;
+    }
+    case "ArrowUp":
+    case "ArrowDown":
+      if (e.shiftKey) return;
+      e.preventDefault();
+      jumpToEditPoint(e.key === "ArrowUp" ? -1 : 1);
+      break;
+  }
+});
+// ボタン(例: ⏩)にフォーカスが残っていると、Spaceを離した時にそのボタンも押されてしまうので止める
+document.addEventListener("keyup", (e) => {
+  if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target)) e.preventDefault();
 });
 
 // ---------- 設定 (Magic Hour APIキー) ----------

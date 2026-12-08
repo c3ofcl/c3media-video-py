@@ -75,4 +75,5 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 規約
 - API のエラーはすべて JSON `{error: "..."}` で返す。グローバルな `@app.errorhandler(Exception)` により、Werkzeug の HTML ではなく必ず JSON が返るので、フロントエンドの `res.json()` が失敗しない。
+- キーボードショートカットは `script.js` 末尾付近の `keydown` 処理にまとまっている（一覧は README の「キーボードショートカット」）。入力欄にフォーカスがあるときは `isTypingTarget` で必ず何もしないようにし、文字入力を邪魔しないこと。
 - README の「制限事項」はコードより古い場合がある（例: トラックをまたいだドラッグ移動は現在は対応済み）。
